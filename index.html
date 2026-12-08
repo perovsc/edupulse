@@ -13,6 +13,194 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script>
+/* EduPulse: чтение таблиц из файлов — CSV/TSV/TXT, Excel (.xlsx/.xls) и PDF.
+   PDF: берём текстовый слой (pdf.js), собираем строки по координате Y и столбцы по пустым промежуткам по X.
+   Сканы (картинки без текста) прочитать нельзя — об этом показываем понятное сообщение. */
+(function () {
+  'use strict';
+  const PDFJS = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
+  const XLSX_URL = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
+  const loaded = {};
+  function loadScript(src) {
+    return loaded[src] = loaded[src] || new Promise((ok, fail) => {
+      const s = document.createElement('script');
+      s.src = src; s.async = true;
+      s.onload = ok; s.onerror = () => { delete loaded[src]; fail(new Error('Не удалось загрузить модуль чтения файла — проверьте интернет и попробуйте ещё раз.')); };
+      document.head.appendChild(s);
+    });
+  }
+  const readAs = (file, how) => new Promise((ok, fail) => {
+    const r = new FileReader();
+    r.onload = () => ok(r.result); r.onerror = () => fail(new Error('Не удалось открыть файл'));
+    how === 'text' ? r.readAsText(file, 'utf-8') : r.readAsArrayBuffer(file);
+  });
+  const ext = f => (f.name.split('.').pop() || '').toLowerCase();
+  const isPdf = f => ext(f) === 'pdf' || f.type === 'application/pdf';
+  const isExcel = f => ['xlsx', 'xls', 'xlsm', 'ods'].includes(ext(f));
+
+  /* ---------- Excel ---------- */
+  async function readExcel(file) {
+    if (!window.XLSX) await loadScript(XLSX_URL);
+    const wb = XLSX.read(await readAs(file, 'buf'), { type: 'array', cellDates: true });
+    // лист со студентами, иначе первый непустой
+    let si = wb.SheetNames.findIndex(n => /stud|студ|уч|рейт|rating/i.test(n));
+    const rowsOf = n => XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, defval: '', raw: false });
+    if (si < 0) si = Math.max(0, wb.SheetNames.findIndex(n => rowsOf(n).length > 1));
+    return { rows: clean(rowsOf(wb.SheetNames[si])), wb, sheets: wb.SheetNames, sheet: si };
+  }
+
+  /* ---------- PDF ---------- */
+  async function readPdf(file) {
+    if (!window.pdfjsLib) await loadScript(PDFJS + 'pdf.min.js');
+    pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS + 'pdf.worker.min.js';
+    const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(await readAs(file, 'buf')) }).promise;
+    const lines = [];
+    let chars = 0;
+    for (let p = 1; p <= Math.min(pdf.numPages, 60); p++) {
+      const page = await pdf.getPage(p);
+      const tc = await page.getTextContent();
+      const items = tc.items.filter(it => it.str && it.str.trim()).map(it => {
+        const h = Math.abs(it.transform[3]) || Math.abs(it.height) || 10;
+        return { x0: it.transform[4], x1: it.transform[4] + (it.width || it.str.length * h * 0.5), y: it.transform[5], h, s: it.str };
+      });
+      chars += items.reduce((a, it) => a + it.s.trim().length, 0);
+      items.sort((a, b) => b.y - a.y || a.x0 - b.x0);
+      // строки: элементы с близкой координатой Y
+      const pageLines = [];
+      items.forEach(it => {
+        const L = pageLines.find(l => Math.abs(l.y - it.y) <= Math.max(2, Math.min(l.h, it.h) * 0.45));
+        if (L) { L.items.push(it); L.h = Math.max(L.h, it.h); } else pageLines.push({ y: it.y, h: it.h, items: [it], page: p });
+      });
+      pageLines.sort((a, b) => b.y - a.y);
+      pageLines.forEach(L => {
+        L.items.sort((a, b) => a.x0 - b.x0);
+        // склеиваем соседние куски в ячейку, если между ними обычный пробел
+        const cells = [];
+        L.items.forEach(it => {
+          const c = cells[cells.length - 1];
+          if (c && it.x0 - c.x1 < Math.max(3, it.h * 0.9)) { c.s += (it.x0 - c.x1 > it.h * 0.12 && !/\s$/.test(c.s) ? ' ' : '') + it.s; c.x1 = Math.max(c.x1, it.x1); }
+          else cells.push({ x0: it.x0, x1: it.x1, s: it.s });
+        });
+        cells.forEach(c => c.s = c.s.replace(/\s+/g, ' ').trim());
+        lines.push({ page: p, y: L.y, h: L.h, cells: cells.filter(c => c.s) });
+      });
+    }
+    if (chars < 5) throw new Error('В этом PDF нет текста (это скан или картинка). Сохраните таблицу в PDF из Excel/Google Таблиц или загрузите Excel/CSV.');
+    const rows = linesToRows(lines);
+    if (rows.length < 2) throw new Error('В PDF не нашлась таблица: нужна строка заголовков и хотя бы одна строка данных.');
+    return { rows };
+  }
+
+  function linesToRows(lines) {
+    const multi = lines.filter(l => l.cells.length >= 2);
+    if (!multi.length) return clean(lines.map(l => l.cells.map(c => c.s)));
+    // столбцы = промежутки по X, покрытые ячейками «полных» строк таблицы
+    const maxC = Math.max(...multi.map(l => l.cells.length));
+    const ref = multi.filter(l => l.cells.length >= Math.max(2, Math.ceil(maxC * 0.6)));
+    const mergeIv = iv => {
+      iv.sort((a, b) => a[0] - b[0]);
+      const out = [];
+      iv.forEach(([a, b]) => {
+        const last = out[out.length - 1];
+        if (last && a <= last[1] + 1) last[1] = Math.max(last[1], b); else out.push([a, b]);
+      });
+      return out;
+    };
+    const iv = [];
+    ref.forEach(l => l.cells.forEach(c => iv.push([c.x0, c.x1])));
+    let cols = mergeIv(iv.slice());
+    // столбцы, где текст всегда переносится (длинные ФИО), в «полных» строках пустые —
+    // добавляем их по ячейкам из строк внутри таблицы, которые не попадают ни в один столбец
+    const span = {};
+    ref.forEach(l => { const s = span[l.page] = span[l.page] || { top: -Infinity, bot: Infinity, h: l.h || 10 }; s.top = Math.max(s.top, l.y); s.bot = Math.min(s.bot, l.y); });
+    lines.forEach(l => {
+      const s = span[l.page]; if (!s || l.y > s.top + s.h * 2.6 || l.y < s.bot - s.h * 2.6) return;
+      l.cells.forEach(c => { if (!cols.some(([a, b]) => Math.min(b, c.x1) - Math.max(a, c.x0) > 0)) iv.push([c.x0, c.x1]); });
+    });
+    cols = mergeIv(iv);
+    const colOf = c => {
+      let best = -1, bestOv = -Infinity;
+      cols.forEach(([a, b], i) => {
+        const ov = Math.min(b, c.x1) - Math.max(a, c.x0);
+        const dist = ov > 0 ? ov : -Math.min(Math.abs(c.x0 - b), Math.abs(a - c.x1));
+        if (dist > bestOv) { bestOv = dist; best = i; }
+      });
+      return best;
+    };
+    const L = lines.map(l => {
+      const row = new Array(cols.length).fill('');
+      l.cells.forEach(c => { const i = colOf(c); row[i] = row[i] ? row[i] + ' ' + c.s : c.s; });
+      return { page: l.page, y: l.y, h: l.h || 10, row, filled: row.filter(Boolean).length };
+    });
+    // «опорные» строки — заполнено не меньше 60% столбцов; остальные строки текста —
+    // это перенесённые части ячеек (длинное ФИО, заголовок в 2 строки): приклеиваем их к ближайшей опорной
+    const maxF = Math.max(...L.map(x => x.filled));
+    const need = Math.max(2, Math.ceil(maxF * 0.6));
+    const cores = L.filter(x => x.filled >= need);
+    const parts = new Map(cores.map(c => [c, [c]]));
+    L.forEach(x => {
+      if (x.filled >= need) return;
+      let best = null, bd = Infinity;
+      cores.forEach(c => { if (c.page !== x.page) return; const d = Math.abs(c.y - x.y); if (d < bd) { bd = d; best = c; } });
+      if (best && bd <= Math.max(best.h, x.h) * 2.6) parts.get(best).push(x);
+      // дальше — заголовок документа, подписи, номера страниц: пропускаем
+    });
+    const out = [];
+    let header = null;
+    cores.forEach(c => {
+      const ps = parts.get(c).sort((a, b) => b.y - a.y);
+      const row = cols.map((_, i) => ps.map(p => p.row[i]).filter(Boolean).join(' '));
+      const key = row.join('|~|');
+      if (!header) header = key;
+      else if (key === header) return; // заголовок, повторённый на следующей странице
+      out.push(row);
+    });
+    return clean(out);
+  }
+
+  /* ---------- CSV / TSV / TXT ---------- */
+  function parseDelimited(text) {
+    text = String(text).replace(/^﻿/, '');
+    const first = text.split(/\r?\n/).find(l => l.trim()) || '';
+    const delim = [';', ',', '\t'].map(d => [d, first.split(d).length]).sort((a, b) => b[1] - a[1])[0][0];
+    const rows = []; let row = [], cur = '', q = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (q) {
+        if (ch === '"') { if (text[i + 1] === '"') { cur += '"'; i++; } else q = false; }
+        else cur += ch;
+      } else if (ch === '"') q = true;
+      else if (ch === delim) { row.push(cur); cur = ''; }
+      else if (ch === '\n' || ch === '\r') {
+        if (ch === '\r' && text[i + 1] === '\n') i++;
+        row.push(cur); rows.push(row); row = []; cur = '';
+      } else cur += ch;
+    }
+    if (cur !== '' || row.length) { row.push(cur); rows.push(row); }
+    return clean(rows);
+  }
+
+  // убрать пустые строки и полностью пустые столбцы
+  function clean(rows) {
+    rows = rows.map(r => r.map(v => v instanceof Date ? v.toISOString().slice(0, 10) : String(v ?? '').trim()))
+      .filter(r => r.some(c => c !== ''));
+    const w = Math.max(0, ...rows.map(r => r.length));
+    const keep = [...Array(w).keys()].filter(i => rows.some(r => (r[i] ?? '') !== ''));
+    return rows.map(r => keep.map(i => r[i] ?? ''));
+  }
+
+  async function read(file) {
+    if (isPdf(file)) return readPdf(file);
+    if (isExcel(file)) return readExcel(file);
+    return { rows: parseDelimited(await readAs(file, 'text')) };
+  }
+
+  window.EPFile = { read, readPdf, readExcel, parseDelimited, linesToRows, isPdf, isExcel,
+    ACCEPT: '.csv,.tsv,.txt,.xlsx,.xls,.xlsm,.ods,.pdf,text/csv,application/pdf' };
+})();
+
+</script>
 <style>
 :root{
   --bg:#f6f7f9;--card:#fff;--ink:#16181d;--muted:#667085;--line:#e6e8ec;
@@ -743,7 +931,7 @@ EP.show = id => {
       <div class="hstat"><b>56,8%</b><span>узнают о плохой работе ментора из <b>жалоб и запросов на возврат</b> (21 из 37)</span></div>
       <div class="hstat"><b>64,9%</b><span>теряют <b>10% студентов и больше</b> до конца курса (24 из 37)</span></div>
     </div>
-    <div class="honest"><span>ℹ️</span><span><b>Честно о текущем этапе:</b> EduPulse анализирует таблицы, которые вы вводите или загружаете (CSV / ручной ввод). Он ускоряет сведение, анализ и поиск рисков, но пока не заменяет ручной сбор исходных данных — интеграции с LMS в планах.</span></div>
+    <div class="honest"><span>ℹ️</span><span><b>Честно о текущем этапе:</b> EduPulse анализирует таблицы, которые вы вводите или загружаете (Excel, CSV, PDF с таблицей или ручной ввод). Он ускоряет сведение, анализ и поиск рисков, но пока не заменяет ручной сбор исходных данных — интеграции с LMS в планах.</span></div>
   </div>
 </section>
 
@@ -797,8 +985,8 @@ EP.show = id => {
       <a class="mod" data-dash="integ"><b>🔌 Интеграции</b><span>Синхронизация с Google Sheets, Telegram-бот с командами для менторов</span></a>
       <a class="mod" data-dash="digest"><b>📨 Telegram-дайджест</b><span>Сообщение координаторам на понедельник: кому написать на этой неделе</span></a>
       <a class="mod" data-dash="pilot"><b>📈 Отчёт пилота</b><span>Изменение показателей у студентов, с которыми связались, против тех, с кем нет; проверка гипотез; журнал вмешательств</span></a>
-      <a class="mod" data-dash="data"><b>⚙️ Данные и настройки</b><span>Импорт Excel и CSV с сопоставлением столбцов, формат GeOnline, веса KPI и рейтинга</span></a>
-      <a class="mod" href="#demo"><b>🧮 Своя таблица</b><span>Ручной ввод и CSV, статусы Норма / Внимание / Риск, анализ «до/после»</span></a>
+      <a class="mod" data-dash="data"><b>⚙️ Данные и настройки</b><span>Импорт Excel, CSV и PDF с сопоставлением столбцов, формат GeOnline, веса KPI и рейтинга</span></a>
+      <a class="mod" href="#demo"><b>🧮 Своя таблица</b><span>Ручной ввод, Excel, CSV и PDF, статусы Норма / Внимание / Риск, анализ «до/после», рейтинг студентов</span></a>
       <a class="mod" href="#calc"><b>⏱ Калькулятор экономии</b><span>Во сколько раз быстрее анализ, часы и ₸ в месяц, потери от оттока</span></a>
       <a class="mod" href="#pricing"><b>💳 Тарифы и промо 300 ₸</b><span>7 990 / 5 990 ₸ в месяц, бронь пилота, анкета пилота</span></a>
       <a class="mod" href="#funnel"><b>🔎 Воронка и QR</b><span>Шаги пилота, время до анализа, UTM-метки, QR-код, Google Sheets, GA и Метрика</span></a>
@@ -819,7 +1007,7 @@ EP.show = id => {
       <div class="row">
         <button class="btn sm pri" data-go="example">▶ Загрузить пример таблицы</button>
         <button class="btn sm" data-go="blank">＋ Создать свою таблицу</button>
-        <button class="btn sm" data-go="import">⇪ Импорт CSV</button>
+        <button class="btn sm" data-go="import">⇪ Загрузить файл (Excel / CSV / PDF)</button>
         <button class="btn sm" data-go="session">↺ Сбросить / Новая сессия</button>
       </div>
     </div>
@@ -829,9 +1017,11 @@ EP.show = id => {
     <div class="tabs" id="wsTabs" role="tablist">
       <button data-tab="table" role="tab">Таблица</button>
       <button data-tab="analysis" role="tab">Анализ</button>
+      <button data-tab="rank" role="tab">🏆 Рейтинг</button>
     </div>
     <div id="paneTable"></div>
     <div id="paneAnalysis" class="hidden"></div>
+    <div id="paneRank" class="hidden"></div>
   </div>
 </section>
 
@@ -2427,7 +2617,7 @@ function viewData(){
     <p class="note" style="margin-top:-6px">${t('Upload an Excel (.xlsx) or CSV file — or copy the cells in Excel / Google Sheets and paste them here. Column names in English or Russian are recognised automatically. Import once a week: each import adds a point to every student\'s trend.')}</p>
     <div class="steps"><span class="on">${t('1. Choose what you import')}</span><span class="${hdr?'on':''}">${t('2. Add the data')}</span><span class="${hdr?'on':''}">${t('3. Match the columns')}</span></div>
     <div class="filters"><div class="seg"><button data-itype="S" class="${im.type==='S'?'on':''}">${t('Students')}</button><button data-itype="M" class="${im.type==='M'?'on':''}">${t('Mentors')}</button></div>
-      <input type="file" id="impFile" accept=".xlsx,.xls,.csv,.tsv,.txt"><button class="btn sm" id="tpl">${t('Copy template')}</button></div>
+      <input type="file" id="impFile" accept=".xlsx,.xls,.csv,.tsv,.txt,.pdf"><button class="btn sm" id="tpl">${t('Copy template')}</button></div>
     <textarea id="impPaste" placeholder="${t('Paste cells from Excel / Google Sheets here (first row = headers)…')}"></textarea>
     <div class="filters" style="margin-top:8px;margin-bottom:0"><button class="btn pri" id="impRead">${t('Read data')}</button><button class="btn" id="loadDemo">${t('Reset to demo data')}</button><button class="btn" id="exportS">${t('Copy current students as CSV')}</button></div>
   </div>
@@ -2681,6 +2871,10 @@ function bind(v,d){
             const si=Math.max(0,wb.SheetNames.findIndex(n=>/stud|студ|уч/i.test(n)));
             setRaw(XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[si]],{header:1,defval:''}),wb.SheetNames,si)}catch(e){toast(t('Could not read the file'))}};
           r.readAsArrayBuffer(f);
+        } else if(ext==='pdf'){
+          if(!window.EPFile) return toast('PDF reader did not load');
+          toast(LANG==='ru'?'Читаю PDF…':'Reading PDF…');
+          EPFile.readPdf(f).then(res=>setRaw(res.rows)).catch(e=>toast(e&&e.message?e.message:t('Could not read the file')));
         } else {const r=new FileReader();r.onload=()=>setRaw(parseDelimited(String(r.result)));r.readAsText(f)}
       } else if(txt.trim()) setRaw(parseDelimited(txt));
       else toast(t('Nothing to read — upload a file or paste cells'));
@@ -3037,8 +3231,9 @@ function stats_() {
         <div class="row" style="justify-content:center;margin-top:16px">
           <button class="btn pri lg" data-act="example">▶ Загрузить пример таблицы</button>
           <button class="btn lg" data-act="blank">＋ Создать свою таблицу</button>
-          <button class="btn lg" data-act="import">⇪ Импорт CSV</button>
-        </div></div>`;
+          <button class="btn lg" data-act="import">⇪ Загрузить файл</button>
+        </div>
+        <p class="note" style="margin-top:10px">Файл: Excel (.xlsx, .xls), CSV или PDF с таблицей</p></div>`;
       return;
     }
     const roleOpts = cur => ROLES.map(([k, l]) => `<option value="${k}" ${k === cur ? 'selected' : ''}>${l}</option>`).join('');
@@ -3058,7 +3253,7 @@ function stats_() {
       <div class="toolbar">
         <button class="btn sm" data-act="addrow">＋ Строка</button>
         <button class="btn sm" data-act="addcol">＋ Столбец</button>
-        <button class="btn sm" data-act="import">⇪ Импорт CSV</button>
+        <button class="btn sm" data-act="import" title="Excel, CSV или PDF">⇪ Загрузить файл (Excel / CSV / PDF)</button>
         <button class="btn sm" data-act="export">⇩ Экспорт CSV</button>
         <span class="note" style="margin-left:auto">Изменения сохраняются в этой сессии автоматически</span>
       </div>
@@ -3140,15 +3335,90 @@ function stats_() {
         <a class="btn ghost" href="#calc">Сколько времени это экономит →</a></div>`;
   }
 
+  /* ---------- rendering: ranking ---------- */
+  const MEDAL = ['🥇', '🥈', '🥉'];
+  let rankShow = S.get('rankShow', 10);
+  // балл для рейтинга: «Стало»; если его нет — «Было»; если нет и его — среднее посещаемости и активности
+  function ranking(A) {
+    const scoreOf = r => r.after != null ? r.after : r.before != null ? r.before : avg([r.att, r.act]);
+    const list = A.R.map(r => Object.assign({}, r, { score: scoreOf(r) })).filter(r => r.score != null)
+      .sort((a, b) => b.score - a.score || (b.delta ?? -1e9) - (a.delta ?? -1e9) || a.name.localeCompare(b.name, 'ru'));
+    let place = 0, prev = null;
+    list.forEach((r, i) => { if (r.score !== prev) { place = i + 1; prev = r.score; } r.place = place; });
+    const gp = {};
+    list.forEach(r => { const g = gp[r.group] = gp[r.group] || []; g.push(r); r.gplace = g.length; });
+    list.forEach(r => r.gsize = gp[r.group].length);
+    const groups = Object.entries(gp).map(([k, l]) => ({ key: k, n: l.length, score: avg(l.map(r => r.score)), delta: avg(l.filter(r => r.delta != null).map(r => r.delta)), top: l[0] }))
+      .sort((a, b) => b.score - a.score);
+    const basis = colOf('after') ? 'after' : colOf('before') ? 'before' : 'mix';
+    return { list, groups, basis };
+  }
+  function rankText(RK, n) {
+    const lines = ['🏆 Рейтинг студентов — EduPulse'];
+    RK.list.slice(0, n).forEach(r => lines.push(`${MEDAL[r.place - 1] || r.place + '.'} ${r.name} (${r.group}) — ${nf(r.score)}${r.delta != null ? ` (${r.delta > 0 ? '+' : ''}${nf(r.delta)})` : ''}`));
+    const up = RK.list.filter(r => r.delta > 0).sort((a, b) => b.delta - a.delta)[0];
+    if (up) lines.push('', `🚀 Самый большой рост: ${up.name} +${nf(up.delta)} б.`);
+    return lines.join('\n');
+  }
+  function renderRanking(A) {
+    const el = $('#paneRank'); if (!el) return;
+    if (!T || !A.n) {
+      el.innerHTML = `<div class="empty-state"><h3>Рейтинг появится после загрузки данных</h3><p class="muted">Загрузите пример, свой файл (Excel, CSV, PDF) или заполните таблицу — рейтинг студентов построится автоматически.</p>
+        <div class="row" style="justify-content:center;margin-top:14px"><button class="btn pri" data-act="example">▶ Загрузить пример таблицы</button><button class="btn" data-act="import">⇪ Загрузить файл</button></div></div>`;
+      return;
+    }
+    const RK = ranking(A);
+    if (!RK.list.length) {
+      el.innerHTML = `<div class="callout warn">Для рейтинга нужен числовой балл. Во вкладке «Таблица» задайте столбцу с баллом тип «Стало (балл 0–100)».</div>`;
+      return;
+    }
+    const basisTxt = { after: 'по баллу «Стало»', before: 'по баллу «Было» (столбца «Стало» нет)', mix: 'по среднему посещаемости и активности (столбцов с баллом нет)' }[RK.basis];
+    const pod = RK.list.slice(0, 3).map((r, i) => `<div class="card" style="text-align:center;padding:16px 12px${i === 0 ? ';border-color:#f5c542;box-shadow:0 0 0 2px #fdf0c4 inset' : ''}">
+        <div style="font-size:34px;line-height:1">${MEDAL[r.place - 1] || '🏅'}</div><div style="font-weight:700;margin-top:6px">${esc(r.name)}</div>
+        <div class="note">${esc(r.group)} · ${esc(r.mentor)}</div><div style="font-size:26px;font-weight:800;margin-top:6px">${nf(r.score)}</div>
+        <div class="note">${r.delta != null ? deltaHtml(r.delta, ' б.') : '&nbsp;'}</div></div>`).join('');
+    const growth = RK.list.filter(r => r.delta > 0).sort((a, b) => b.delta - a.delta).slice(0, 3)
+      .map(r => `<div class="risk-item"><div><div class="nm">🚀 ${esc(r.name)}</div><div class="note">${esc(r.group)} · ${nf(r.before)} → ${nf(r.after)} · место #${r.place}</div></div><div style="font-size:16px">${deltaHtml(r.delta, ' б.')}</div></div>`).join('');
+    const gmax = Math.max(100, ...RK.groups.map(g => g.score));
+    const groups = RK.groups.map((g, i) => `<div class="pair"><div class="nm"><span>${MEDAL[i] || (i + 1) + '.'} ${esc(g.key)} <span class="note">· ${g.n} студ. · лидер: ${esc(g.top.name)}</span></span><span><b>${nf(g.score, 1)}</b> ${deltaHtml(g.delta, ' б.')}</span></div>
+        <div class="bars"><div class="b after" style="width:${g.score / gmax * 100}%"></div></div></div>`).join('');
+    const shown = rankShow ? RK.list.slice(0, rankShow) : RK.list;
+    const rows = shown.map(r => `<tr><td class="n"><b>${MEDAL[r.place - 1] || r.place}</b></td><td>${esc(r.name)}</td><td>${esc(r.group)}</td><td>${esc(r.mentor)}</td>
+        <td class="n"><b>${nf(r.score, r.score % 1 ? 1 : 0)}</b></td><td class="n">${deltaHtml(r.delta)}</td><td class="n">${r.gplace} из ${r.gsize}</td><td>${pill(r)}</td></tr>`).join('');
+    const btn = (v, l) => `<button class="btn sm ${rankShow === v ? 'pri' : ''}" data-rshow="${v}">${l}</button>`;
+    el.innerHTML = `
+      <p class="note" style="margin:0 0 12px">Студенты ранжируются ${basisTxt}. При равном балле выше тот, у кого больше рост. Всего в рейтинге: <b>${RK.list.length}</b>.</p>
+      <div class="grid g3">${pod}</div>
+      <div class="grid g2" style="margin-top:16px">
+        <div class="card"><h3>🚀 Самый большой рост</h3>${growth || '<p class="note">Нет данных «было/стало» или роста.</p>'}</div>
+        <div class="card"><h3>Рейтинг групп <small>· средний балл</small></h3>${groups}</div>
+      </div>
+      <div class="card" style="margin-top:16px"><h3 style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">Рейтинг студентов
+          <span style="margin-left:auto;display:flex;gap:6px">${btn(10, 'Топ-10')}${btn(25, 'Топ-25')}${btn(0, 'Все')}</span></h3>
+        <div style="overflow:auto"><table class="plain"><thead><tr><th>Место</th><th>Студент</th><th>Группа</th><th>Ментор</th><th>Балл</th><th>Δ</th><th>В группе</th><th>Статус</th></tr></thead><tbody>${rows}</tbody></table></div>
+        <div class="row" style="margin-top:12px"><button class="btn sm" data-act="rankcopy">📋 Скопировать топ-10 для чата</button><button class="btn sm" data-act="rankcsv">⇩ Экспорт рейтинга CSV</button></div>
+      </div>
+      <div class="callout" style="margin-top:12px"><span class="note">💡 Студентам лучше показывать верх рейтинга и «Самый большой рост», а полный список оставить координатору: публичный низ рейтинга демотивирует тех, кому и так тяжело.</span></div>`;
+  }
+  function exportRanking() {
+    const RK = ranking(analyze());
+    const head = ['Место', 'Студент', 'Группа', 'Ментор', 'Балл', 'Δ было→стало', 'Место в группе', 'Статус'];
+    const lines = [head.map(csvCell).join(';')].concat(RK.list.map(r => [r.place, r.name, r.group, r.mentor, String(r.score).replace('.', ','), r.delta == null ? '' : String(r.delta).replace('.', ','), r.gplace + ' из ' + r.gsize, STATUS[r.status][0]].map(csvCell).join(';')));
+    download('edupulse-rating-' + sid + '.csv', '﻿' + lines.join('\r\n'));
+    track('csv_export', { rows: RK.list.length, mode: 'rating' });
+  }
+
   /* ---------- update cycle ---------- */
   function refresh(full) {
     const A = analyze();
     if (full) renderEditor();
     renderKPI(A);
     renderAnalysis(A);
+    renderRanking(A);
     $$('#wsTabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
     $('#paneTable').classList.toggle('hidden', tab !== 'table');
     $('#paneAnalysis').classList.toggle('hidden', tab !== 'analysis');
+    const pr = $('#paneRank'); if (pr) pr.classList.toggle('hidden', tab !== 'rank');
     emit('table', A);
   }
   function updateRow(rowId) {
@@ -3161,7 +3431,8 @@ function stats_() {
   }
   function setTab(t, viaUser) {
     tab = t; S.set('tab', t); refresh(false);
-    if (t === 'analysis') trackAnalysis();
+    if (t === 'analysis' || t === 'rank') trackAnalysis();
+    if (t === 'rank') track('ranking_view', {}, { once: true });
     if (viaUser) EP.show('demo');
   }
   function trackAnalysis() {
@@ -3244,12 +3515,16 @@ function stats_() {
     ['mentor', /ментор|куратор|наставник|mentor|curator|tutor/i], ['group', /групп|поток|group|stream|когорт|class/i],
     ['name', /фио|студент|ученик|имя|name|student/i]
   ];
-  function importCsvText(text) {
-    const rows = parseCsv(text);
-    if (rows.length < 2) return toast('Не удалось прочитать CSV: нужна строка заголовков и хотя бы одна строка данных');
+  function importCsvText(text) { importRows(parseCsv(text), 'csv'); }
+  function importRows(rows, source) {
+    rows = (rows || []).map(r => r.map(v => String(v ?? '')));
+    // строка заголовков = первая строка, где заполнено хотя бы 2 ячейки
+    const hi = rows.findIndex(r => r.filter(c => c.trim()).length >= 2);
+    if (hi > 0) rows = rows.slice(hi);
+    if (rows.length < 2) return toast('Не удалось найти таблицу: нужна строка заголовков и хотя бы одна строка данных');
     const header = rows[0].map(h => h.trim());
     const used = new Set();
-    const ignored = /^(статус|причины|δ.*)$/i;
+    const ignored = /^(статус|причины|δ.*|№|#|n|место|no\.?)$/i;
     const cols = [];
     header.forEach((h, i) => {
       if (ignored.test(h)) return;
@@ -3261,24 +3536,34 @@ function stats_() {
       } else used.add(role);
       cols.push({ id: uid(), name: h || ('Столбец ' + (i + 1)), role, i });
     });
-    if (!used.has('name') && cols.length && cols[0].role === 'text') cols[0].role = 'name';
-    const data = rows.slice(1, 1001).map(r => ({ id: uid(), c: Object.fromEntries(cols.map(c => [c.id, (r[c.i] ?? '').trim()])) }));
+    if (!used.has('name')) { const c = cols.find(c => c.role === 'text'); if (c) c.role = 'name'; }
+    // если нет «Было/Стало», единственный числовой балл считаем «Стало» — чтобы работали статусы и рейтинг
+    if (!used.has('after') && !used.has('before')) {
+      const c = cols.find(c => c.role === 'number' && /балл|оценк|score|grade|итог|рейтинг|бал/i.test(c.name));
+      if (c) c.role = 'after';
+    }
+    const data = rows.slice(1, 2001).map(r => ({ id: uid(), c: Object.fromEntries(cols.map(c => [c.id, (r[c.i] ?? '').trim()])) }))
+      .filter(r => Object.values(r.c).some(v => v !== ''));
     cols.forEach(c => delete c.i);
-    setTable({ cols, rows: data, source: 'csv', createdAt: Date.now() }, 'csv');
+    setTable({ cols, rows: data, source, createdAt: Date.now() }, source);
     tab = 'table'; S.set('tab', tab);
     refresh(true);
     EP.show('demo');
-    toast('Импортировано строк: ' + data.length + '. Проверьте типы столбцов.');
+    toast('Загружено строк: ' + data.length + '. Проверьте типы столбцов — от них зависят анализ и рейтинг.');
   }
   function pickCsv() {
     const go = () => {
       const inp = document.createElement('input');
-      inp.type = 'file'; inp.accept = '.csv,.tsv,.txt,text/csv';
-      inp.onchange = () => {
+      inp.type = 'file'; inp.accept = window.EPFile ? EPFile.ACCEPT : '.csv,.tsv,.txt,text/csv';
+      inp.onchange = async () => {
         const f = inp.files[0]; if (!f) return;
-        const rd = new FileReader();
-        rd.onload = () => importCsvText(String(rd.result));
-        rd.readAsText(f, 'utf-8');
+        const pdf = /\.pdf$/i.test(f.name), xl = /\.(xlsx|xls|xlsm|ods)$/i.test(f.name);
+        if (!window.EPFile) { const rd = new FileReader(); rd.onload = () => importCsvText(String(rd.result)); rd.readAsText(f, 'utf-8'); return; }
+        if (pdf) toast('Читаю PDF…');
+        try {
+          const res = await EPFile.read(f);
+          importRows(res.rows, pdf ? 'pdf' : xl ? 'excel' : 'csv');
+        } catch (e) { console.error(e); toast(e && e.message ? e.message : 'Не удалось прочитать файл'); }
       };
       inp.click();
     };
@@ -3289,7 +3574,8 @@ function stats_() {
   function bind() {
     const ws = $('#demo');
     ws.addEventListener('click', e => {
-      const a = e.target.closest('[data-act],[data-tab],[data-delrow],[data-delcol]'); if (!a) return;
+      const a = e.target.closest('[data-act],[data-tab],[data-delrow],[data-delcol],[data-rshow]'); if (!a) return;
+      if (a.dataset.rshow != null) { rankShow = +a.dataset.rshow; S.set('rankShow', rankShow); return renderRanking(analyze()); }
       if (a.dataset.tab) return setTab(a.dataset.tab);
       if (a.dataset.delrow) {
         T.rows = T.rows.filter(r => r.id !== a.dataset.delrow); save(); refresh(true); return;
@@ -3306,6 +3592,8 @@ function stats_() {
         case 'blank': return createBlank();
         case 'import': return pickCsv();
         case 'export': return exportCsv();
+        case 'rankcopy': return EP.copy(rankText(ranking(analyze()), 10));
+        case 'rankcsv': return exportRanking();
         case 'addrow': {
           const id = uid(); T.rows.push({ id, c: {} }); save(); refresh(true);
           const i = $(`#paneTable tr[data-row="${id}"] input`); if (i) i.focus(); return;
@@ -3323,14 +3611,14 @@ function stats_() {
       if (t.matches('[data-th]')) {
         const v = num(t.value); if (v == null) return;
         TH[t.dataset.th] = v; S.set('thresholds', TH);
-        T && T.rows.forEach(r => updateRow(r.id)); renderKPI(analyze()); renderAnalysis(analyze()); emit('table'); return;
+        T && T.rows.forEach(r => updateRow(r.id)); const A0 = analyze(); renderKPI(A0); renderAnalysis(A0); renderRanking(A0); emit('table'); return;
       }
       const tr = t.closest('tr[data-row]');
       if (tr && t.dataset.col) {
         const row = T.rows.find(r => r.id === tr.dataset.row); if (!row) return;
         row.c[t.dataset.col] = t.value; save();
         updateRow(row.id);
-        const A = analyze(); renderKPI(A); renderAnalysis(A); emit('table', A);
+        const A = analyze(); renderKPI(A); renderAnalysis(A); renderRanking(A); emit('table', A);
         track('table_edit', {}, { once: true });
       }
     });
@@ -3355,7 +3643,7 @@ function stats_() {
     });
   }
 
-  EP.table = { loadExample, createBlank, pickCsv, importCsvText, exportCsv, setTab, analyze, get: () => T };
+  EP.table = { loadExample, createBlank, pickCsv, importCsvText, importRows, exportCsv, setTab, analyze, get: () => T };
   document.addEventListener('DOMContentLoaded', () => { bind(); refresh(true); if (tab === 'analysis' && T) trackAnalysis(); });
 })();
 
