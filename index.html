@@ -182,7 +182,10 @@
       if (x.filled >= need) return;
       let best = null, bd = Infinity;
       cores.forEach(c => { if (c.page !== x.page) return; const d = Math.abs(c.y - x.y); if (d < bd) { bd = d; best = c; } });
-      if (best && bd <= Math.max(best.h, x.h) * 2.6) parts.get(best).push(x);
+      // перенос ячейки заполняет только пустые клетки опорной строки; если клетки заняты —
+      // это отдельная строка (например, «Орташа балл» / «Итого» под таблицей), а не перенос
+      const clash = best && x.row.some((v, i) => v && best.row[i]);
+      if (best && !clash && bd <= Math.max(best.h, x.h) * 2.6) parts.get(best).push(x);
       // дальше — заголовок документа, подписи, номера страниц: пропускаем
     });
     const out = [];
@@ -2961,7 +2964,9 @@ if(source==='imported'){students=store.get('students',[]);mentors=store.get('men
 // данные из «Своей таблицы» (Excel / CSV / PDF / ручной ввод) — сразу во все вкладки панели
 window.epLoadFromTable=function(p){
   if(!p||!p.students||!p.students.length) return;
-  if(isGeo()){S.scheme='uni';S.mw=structuredClone(UNI_MW);store.set('settings',S)}
+  if(isGeo()){S.scheme='uni';S.mw=structuredClone(UNI_MW)}
+  // нет данных об активности — вовлечённость не учитываем, иначе среднее значение «подтягивает» слабых
+  S.sw=Object.assign({},S.sw,{engagement:p.noEngagement?0:(S.sw.engagement||DEFAULT_SETTINGS.sw.engagement)}); store.set('settings',S);
   students=p.students; mentors=p.mentors||[]; events=[]; store.set('events',events);
   source='imported'; store.set('source',source); store.set('students',students); store.set('mentors',mentors);
 };
@@ -3458,8 +3463,8 @@ function stats_() {
 
   /* ---------- передача в «Панель школы» ---------- */
   // Своя таблица → модель панели (Обзор, Студенты, Рейтинг, Менторы, Тревоги, Дайджест).
-  // Чего нет в таблице, ставим нейтрально (не ухудшает и не улучшает оценку): задания и уроки — «всё сделано»,
-  // активность — 1 день назад. KPI менторов без данных о проверках панель честно показывает как «Нет данных».
+  // Если нет активности/посещаемости, доля сданных заданий и уроков берётся из балла — так статусы панели совпадают
+  // со «Своей таблицей». KPI менторов без данных о проверках панель честно показывает как «Нет данных».
   let dashT;
   function toDashboard(now) {
     clearTimeout(dashT);
@@ -3469,12 +3474,14 @@ function stats_() {
     const pct = v => v == null ? null : Math.max(0, Math.min(100, v));
     const students = A.R.map(r => {
       const score = r.after != null ? r.after : r.before != null ? r.before : avg([r.att, r.act]);
-      const act = pct(r.act), att = pct(r.att);
-      const done = act == null ? 10 : Math.round(act / 10);
+      // нет активности/посещаемости — опираемся на балл (иначе «всё сделано» делает всех здоровыми и прячет риск)
+      const sc = pct(score) ?? 0;
+      const act = pct(r.act) ?? sc, att = pct(r.att) ?? sc;
+      const done = Math.round(act);
       return {
         name: r.name, group: r.group === '—' ? 'Без группы' : r.group, mentor: r.mentor === '—' ? 'Без ментора' : r.mentor,
-        tasks_assigned: 10, tasks_done: done, on_time: done, avg_score: Math.round(pct(score) ?? 0),
-        lessons_total: 10, lessons_watched: att == null ? 10 : Math.round(att / 10),
+        tasks_assigned: 100, tasks_done: done, on_time: r.act == null ? Math.round(done * sc / 100) : done, avg_score: Math.round(sc),
+        lessons_total: 100, lessons_watched: Math.round(att),
         days_since_active: act != null && act < 40 ? 5 : 1, logins_7d: 3,
         hist: r.before != null && r.after != null ? [Math.round(pct(r.before))] : []
       };
@@ -3483,14 +3490,17 @@ function stats_() {
     const mentors = [...new Set(students.map(s => s.mentor))].map(name => ({
       name, subject: '—', avg_check_hours: 24, avg_reply_hours: 2, rating: 4.5, reviews_total: 0, reviews_with_comments: 0, nodata: true
     }));
-    if (window.epLoadFromTable) window.epLoadFromTable({ students, mentors });
+    const noEngagement = !colOf('activity');
+    if (window.epLoadFromTable) window.epLoadFromTable({ students, mentors, noEngagement });
     else {
       const k = x => 'edupulse:v1:' + sid + ':full:' + x;
       try {
         localStorage.setItem(k('students'), JSON.stringify(students)); localStorage.setItem(k('mentors'), JSON.stringify(mentors));
         localStorage.setItem(k('source'), JSON.stringify('imported')); localStorage.setItem(k('events'), '[]');
         const st = JSON.parse(localStorage.getItem(k('settings')) || '{}');
-        if (st.scheme === 'geo') { st.scheme = 'uni'; st.mw = { check: 30, reply: 30, rating: 25, complete: 15, routine: 0 }; localStorage.setItem(k('settings'), JSON.stringify(st)); }
+        if (st.scheme === 'geo') { st.scheme = 'uni'; st.mw = { check: 30, reply: 30, rating: 25, complete: 15, routine: 0 }; }
+        st.sw = Object.assign({ completion: 25, onTime: 20, score: 20, progress: 20, engagement: 15 }, st.sw || {}, { engagement: noEngagement ? 0 : ((st.sw && st.sw.engagement) || 15) });
+        localStorage.setItem(k('settings'), JSON.stringify(st));
       } catch (e) { }
     }
   }
@@ -3604,7 +3614,7 @@ function stats_() {
     ['name', /фио|студент|ученик|имя|name|student|аты|жөні|оқушы|окушы/i]
   ];
   function importCsvText(text) { importRows(parseCsv(text), 'csv'); }
-  function importRows(rows, source) {
+  function importRows(rows, source, fileName) {
     rows = (rows || []).map(r => r.map(v => String(v ?? '')));
     // строка заголовков = первая строка, где заполнено хотя бы 2 ячейки
     const hi = rows.findIndex(r => r.filter(c => c.trim()).length >= 2);
@@ -3637,6 +3647,9 @@ function stats_() {
       // строки итогов («Итого», «Среднее», «Орташа балл») — не студенты
       .filter(r => !Object.values(r.c).some(v => /^(итого|всего|среднее|средний балл|орташа|барлығы|total|average)/i.test(v)));
     cols.forEach(c => delete c.i);
+    // нет столбца группы — берём поток/группу из имени файла (например, «47_ағым_…» → «47 ағым»)
+    const gm = !cols.some(c => c.role === 'group') && String(fileName || '').match(/(\d+)[\s_-]*(ағым|поток|группа|group|stream)/i);
+    if (gm) { const gc = { id: uid(), name: 'Группа', role: 'group' }; cols.splice(1, 0, gc); data.forEach(r => r.c[gc.id] = gm[1] + ' ' + gm[2].toLowerCase()); }
     setTable({ cols, rows: data, source, createdAt: Date.now() }, source);
     tab = colOf('after') || colOf('before') ? 'rank' : 'table'; S.set('tab', tab);
     refresh(true);
@@ -3659,7 +3672,7 @@ function stats_() {
         EPFile.status('Читаю файл «' + f.name + '»…', 0.01);
         try {
           const res = await EPFile.read(f, (m, p) => EPFile.status(m, p));
-          const n = importRows(res.rows, kind);
+          const n = importRows(res.rows, kind, f.name);
           if (n) EPFile.status(`Готово: загружено учеников — ${n}. Анализ и рейтинг построены, данные переданы во все вкладки «Панели школы».`, 'ok');
           else EPFile.status('В файле не нашлась таблица: нужна строка заголовков и хотя бы одна строка данных.', 'error');
         } catch (e) { console.error(e); EPFile.status(e && e.message ? e.message : 'Не удалось прочитать файл', 'error'); }
