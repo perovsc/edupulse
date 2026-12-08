@@ -14,9 +14,9 @@
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script>
-/* EduPulse: чтение таблиц из файлов — CSV/TSV/TXT, Excel (.xlsx/.xls) и PDF.
-   PDF: берём текстовый слой (pdf.js), собираем строки по координате Y и столбцы по пустым промежуткам по X.
-   Сканы (картинки без текста) прочитать нельзя — об этом показываем понятное сообщение. */
+/* EduPulse: чтение таблиц из файлов — CSV/TSV/TXT, Excel (.xlsx/.xls) и PDF с текстом.
+   PDF: берём текстовый слой (pdf.js), строки по координате Y, столбцы по пустым промежуткам по X.
+   Сканы, скриншоты и фото (картинки без текста) не читаем — показываем понятную инструкцию, как загрузить исходную таблицу. */
 (function () {
   'use strict';
   const PDFJS = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
@@ -38,26 +38,84 @@
   const ext = f => (f.name.split('.').pop() || '').toLowerCase();
   const isPdf = f => ext(f) === 'pdf' || f.type === 'application/pdf';
   const isExcel = f => ['xlsx', 'xls', 'xlsm', 'ods'].includes(ext(f));
+  const isImage = f => /^image\//.test(f.type) || ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'heic'].includes(ext(f));
+
+  /* ---------- заметный статус загрузки: прогресс и ошибки не исчезают сами ---------- */
+  let box;
+  function status(msg, kind) {
+    if (!box) {
+      box = document.createElement('div');
+      box.setAttribute('role', 'status');
+      box.style.cssText = 'position:fixed;left:50%;bottom:22px;transform:translateX(-50%);z-index:2147483000;max-width:min(560px,calc(100vw - 24px));' +
+        'background:#101828;color:#fff;border-radius:14px;padding:14px 44px 14px 16px;font:500 14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;box-shadow:0 10px 30px rgba(0,0,0,.25)';
+      box.innerHTML = '<div data-m></div><div data-bar style="height:6px;border-radius:4px;background:rgba(255,255,255,.18);margin-top:10px;overflow:hidden;display:none"><i style="display:block;height:100%;width:0;background:#4f8cff;transition:width .3s"></i></div>' +
+        '<button type="button" aria-label="Закрыть" style="position:absolute;right:8px;top:8px;width:28px;height:28px;border:0;border-radius:8px;background:rgba(255,255,255,.12);color:#fff;font-size:16px;cursor:pointer">×</button>';
+      box.querySelector('button').onclick = () => { box.style.display = 'none'; };
+      document.body.appendChild(box);
+    }
+    if (msg == null) { box.style.display = 'none'; return; }
+    box.style.display = 'block';
+    box.style.background = kind === 'error' ? '#b42318' : kind === 'ok' ? '#067647' : '#101828';
+    box.querySelector('[data-m]').textContent = msg;
+    const bar = box.querySelector('[data-bar]');
+    bar.style.display = typeof kind === 'number' ? 'block' : 'none';
+    if (typeof kind === 'number') bar.firstChild.style.width = Math.round(kind * 100) + '%';
+    clearTimeout(box._t);
+    if (kind === 'ok') box._t = setTimeout(() => { box.style.display = 'none'; }, 4000);
+  }
 
   /* ---------- Excel ---------- */
   async function readExcel(file) {
     if (!window.XLSX) await loadScript(XLSX_URL);
     const wb = XLSX.read(await readAs(file, 'buf'), { type: 'array', cellDates: true });
     // лист со студентами, иначе первый непустой
-    let si = wb.SheetNames.findIndex(n => /stud|студ|уч|рейт|rating/i.test(n));
+    let si = wb.SheetNames.findIndex(n => /stud|студ|уч|оқу|рейт|rating/i.test(n));
     const rowsOf = n => XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, defval: '', raw: false });
     if (si < 0) si = Math.max(0, wb.SheetNames.findIndex(n => rowsOf(n).length > 1));
     return { rows: clean(rowsOf(wb.SheetNames[si])), wb, sheets: wb.SheetNames, sheet: si };
   }
 
+  /* ---------- слова с координатами → строки и ячейки ---------- */
+  // items: {x0, x1, y (больше = выше), h, s}
+  function itemsToLines(items, page, lines) {
+    items.sort((a, b) => b.y - a.y || a.x0 - b.x0);
+    const pageLines = [];
+    items.forEach(it => {
+      const L = pageLines.find(l => Math.abs(l.y - it.y) <= Math.max(2, Math.min(l.h, it.h) * 0.45));
+      if (L) { L.items.push(it); L.h = Math.max(L.h, it.h); } else pageLines.push({ y: it.y, h: it.h, items: [it] });
+    });
+    pageLines.sort((a, b) => b.y - a.y);
+    pageLines.forEach(L => {
+      L.items.sort((a, b) => a.x0 - b.x0);
+      // склеиваем соседние куски в ячейку, если между ними обычный пробел
+      const cells = [];
+      L.items.forEach(it => {
+        const c = cells[cells.length - 1];
+        if (c && it.x0 - c.x1 < Math.max(3, it.h * 0.9)) { c.s += (it.x0 - c.x1 > it.h * 0.12 && !/\s$/.test(c.s) ? ' ' : '') + it.s; c.x1 = Math.max(c.x1, it.x1); }
+        else cells.push({ x0: it.x0, x1: it.x1, s: it.s });
+      });
+      cells.forEach(c => c.s = c.s.replace(/\s+/g, ' ').trim());
+      lines.push({ page, y: L.y, h: L.h, cells: cells.filter(c => c.s) });
+    });
+  }
+
+  /* ---------- картинки и сканы ---------- */
+  // Распознавание текста (OCR) с картинок в браузере проверяли: на типичных скриншотах таблиц (мелкий шрифт,
+  // цветной фон, сетка) цифры читаются с ошибками — неверные баллы хуже, чем честный отказ. Поэтому просим исходную таблицу.
+  const NO_TEXT = 'В файле нет текста — это картинка (скан, скриншот или фото таблицы), цифры из неё нельзя прочитать надёжно. '+
+      'Загрузите саму таблицу: в Google Таблицах — Файл → Скачать → Microsoft Excel (.xlsx); в Excel — сохраните как .xlsx или CSV. '+
+      'Если нужен PDF — сохраните его из Excel/Google Таблиц (Файл → Скачать → PDF), а не скриншотом.';
+  async function readImage() { throw new Error(NO_TEXT); }
+
   /* ---------- PDF ---------- */
-  async function readPdf(file) {
+  async function readPdf(file, onProgress) {
     if (!window.pdfjsLib) await loadScript(PDFJS + 'pdf.min.js');
     pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS + 'pdf.worker.min.js';
     const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(await readAs(file, 'buf')) }).promise;
     const lines = [];
     let chars = 0;
-    for (let p = 1; p <= Math.min(pdf.numPages, 60); p++) {
+    const N = Math.min(pdf.numPages, 60);
+    for (let p = 1; p <= N; p++) {
       const page = await pdf.getPage(p);
       const tc = await page.getTextContent();
       const items = tc.items.filter(it => it.str && it.str.trim()).map(it => {
@@ -65,28 +123,9 @@
         return { x0: it.transform[4], x1: it.transform[4] + (it.width || it.str.length * h * 0.5), y: it.transform[5], h, s: it.str };
       });
       chars += items.reduce((a, it) => a + it.s.trim().length, 0);
-      items.sort((a, b) => b.y - a.y || a.x0 - b.x0);
-      // строки: элементы с близкой координатой Y
-      const pageLines = [];
-      items.forEach(it => {
-        const L = pageLines.find(l => Math.abs(l.y - it.y) <= Math.max(2, Math.min(l.h, it.h) * 0.45));
-        if (L) { L.items.push(it); L.h = Math.max(L.h, it.h); } else pageLines.push({ y: it.y, h: it.h, items: [it], page: p });
-      });
-      pageLines.sort((a, b) => b.y - a.y);
-      pageLines.forEach(L => {
-        L.items.sort((a, b) => a.x0 - b.x0);
-        // склеиваем соседние куски в ячейку, если между ними обычный пробел
-        const cells = [];
-        L.items.forEach(it => {
-          const c = cells[cells.length - 1];
-          if (c && it.x0 - c.x1 < Math.max(3, it.h * 0.9)) { c.s += (it.x0 - c.x1 > it.h * 0.12 && !/\s$/.test(c.s) ? ' ' : '') + it.s; c.x1 = Math.max(c.x1, it.x1); }
-          else cells.push({ x0: it.x0, x1: it.x1, s: it.s });
-        });
-        cells.forEach(c => c.s = c.s.replace(/\s+/g, ' ').trim());
-        lines.push({ page: p, y: L.y, h: L.h, cells: cells.filter(c => c.s) });
-      });
+      itemsToLines(items, p, lines);
     }
-    if (chars < 5) throw new Error('В этом PDF нет текста (это скан или картинка). Сохраните таблицу в PDF из Excel/Google Таблиц или загрузите Excel/CSV.');
+    if (chars < 5) throw new Error(NO_TEXT);
     const rows = linesToRows(lines);
     if (rows.length < 2) throw new Error('В PDF не нашлась таблица: нужна строка заголовков и хотя бы одна строка данных.');
     return { rows };
@@ -190,13 +229,14 @@
     return rows.map(r => keep.map(i => r[i] ?? ''));
   }
 
-  async function read(file) {
-    if (isPdf(file)) return readPdf(file);
+  async function read(file, onProgress) {
+    if (isPdf(file)) return readPdf(file, onProgress);
     if (isExcel(file)) return readExcel(file);
+    if (isImage(file)) return readImage(file, onProgress);
     return { rows: parseDelimited(await readAs(file, 'text')) };
   }
 
-  window.EPFile = { read, readPdf, readExcel, parseDelimited, linesToRows, isPdf, isExcel,
+  window.EPFile = { read, readPdf, readExcel, readImage, parseDelimited, linesToRows, isPdf, isExcel, isImage, status,
     ACCEPT: '.csv,.tsv,.txt,.xlsx,.xls,.xlsm,.ods,.pdf,text/csv,application/pdf' };
 })();
 
@@ -2871,10 +2911,11 @@ function bind(v,d){
             const si=Math.max(0,wb.SheetNames.findIndex(n=>/stud|студ|уч/i.test(n)));
             setRaw(XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[si]],{header:1,defval:''}),wb.SheetNames,si)}catch(e){toast(t('Could not read the file'))}};
           r.readAsArrayBuffer(f);
-        } else if(ext==='pdf'){
-          if(!window.EPFile) return toast('PDF reader did not load');
-          toast(LANG==='ru'?'Читаю PDF…':'Reading PDF…');
-          EPFile.readPdf(f).then(res=>setRaw(res.rows)).catch(e=>toast(e&&e.message?e.message:t('Could not read the file')));
+        } else if(window.EPFile&&(EPFile.isPdf(f)||EPFile.isImage(f))){
+          EPFile.status((LANG==='ru'?'Читаю файл «':'Reading «')+f.name+'»…',0.01);
+          EPFile.read(f,(m,p)=>EPFile.status(m,p)).then(res=>{setRaw(res.rows);
+            EPFile.status(LANG==='ru'?`Таблица прочитана (${res.rows.length-1} строк${res.ocr?', распознана с картинки — проверьте цифры':''}). Ниже сопоставьте столбцы и нажмите «Импорт».`:`Table read (${res.rows.length-1} rows). Map the columns below and press Import.`,'ok')})
+            .catch(e=>EPFile.status(e&&e.message?e.message:t('Could not read the file'),'error'));
         } else {const r=new FileReader();r.onload=()=>setRaw(parseDelimited(String(r.result)));r.readAsText(f)}
       } else if(txt.trim()) setRaw(parseDelimited(txt));
       else toast(t('Nothing to read — upload a file or paste cells'));
@@ -2917,6 +2958,13 @@ document.getElementById('roleSel').onchange=e=>{const v=e.target.value;ROLE=v?{t
 /* init */
 setTimeout(()=>{if(integ.sheets.auto&&(integ.sheets.urlS||integ.sheets.urlM))syncSheets(false);scheduleSheets();startTg()},300);
 if(source==='imported'){students=store.get('students',[]);mentors=store.get('mentors',[]);if(!students.length&&!mentors.length){source='demo';demo()}}else demo();
+// данные из «Своей таблицы» (Excel / CSV / PDF / ручной ввод) — сразу во все вкладки панели
+window.epLoadFromTable=function(p){
+  if(!p||!p.students||!p.students.length) return;
+  if(isGeo()){S.scheme='uni';S.mw=structuredClone(UNI_MW);store.set('settings',S)}
+  students=p.students; mentors=p.mentors||[]; events=[]; store.set('events',events);
+  source='imported'; store.set('source',source); store.set('students',students); store.set('mentors',mentors);
+};
 render();
 </script>
 <script type="text/plain" id="gasCode">
@@ -3408,6 +3456,45 @@ function stats_() {
     track('csv_export', { rows: RK.list.length, mode: 'rating' });
   }
 
+  /* ---------- передача в «Панель школы» ---------- */
+  // Своя таблица → модель панели (Обзор, Студенты, Рейтинг, Менторы, Тревоги, Дайджест).
+  // Чего нет в таблице, ставим нейтрально (не ухудшает и не улучшает оценку): задания и уроки — «всё сделано»,
+  // активность — 1 день назад. KPI менторов без данных о проверках панель честно показывает как «Нет данных».
+  let dashT;
+  function toDashboard(now) {
+    clearTimeout(dashT);
+    if (!now) { dashT = setTimeout(() => toDashboard(true), 600); return; }
+    if (!T || T.source === 'example') return;
+    const A = analyze();
+    const pct = v => v == null ? null : Math.max(0, Math.min(100, v));
+    const students = A.R.map(r => {
+      const score = r.after != null ? r.after : r.before != null ? r.before : avg([r.att, r.act]);
+      const act = pct(r.act), att = pct(r.att);
+      const done = act == null ? 10 : Math.round(act / 10);
+      return {
+        name: r.name, group: r.group === '—' ? 'Без группы' : r.group, mentor: r.mentor === '—' ? 'Без ментора' : r.mentor,
+        tasks_assigned: 10, tasks_done: done, on_time: done, avg_score: Math.round(pct(score) ?? 0),
+        lessons_total: 10, lessons_watched: att == null ? 10 : Math.round(att / 10),
+        days_since_active: act != null && act < 40 ? 5 : 1, logins_7d: 3,
+        hist: r.before != null && r.after != null ? [Math.round(pct(r.before))] : []
+      };
+    });
+    if (!students.length) return;
+    const mentors = [...new Set(students.map(s => s.mentor))].map(name => ({
+      name, subject: '—', avg_check_hours: 24, avg_reply_hours: 2, rating: 4.5, reviews_total: 0, reviews_with_comments: 0, nodata: true
+    }));
+    if (window.epLoadFromTable) window.epLoadFromTable({ students, mentors });
+    else {
+      const k = x => 'edupulse:v1:' + sid + ':full:' + x;
+      try {
+        localStorage.setItem(k('students'), JSON.stringify(students)); localStorage.setItem(k('mentors'), JSON.stringify(mentors));
+        localStorage.setItem(k('source'), JSON.stringify('imported')); localStorage.setItem(k('events'), '[]');
+        const st = JSON.parse(localStorage.getItem(k('settings')) || '{}');
+        if (st.scheme === 'geo') { st.scheme = 'uni'; st.mw = { check: 30, reply: 30, rating: 25, complete: 15, routine: 0 }; localStorage.setItem(k('settings'), JSON.stringify(st)); }
+      } catch (e) { }
+    }
+  }
+
   /* ---------- update cycle ---------- */
   function refresh(full) {
     const A = analyze();
@@ -3415,6 +3502,7 @@ function stats_() {
     renderKPI(A);
     renderAnalysis(A);
     renderRanking(A);
+    toDashboard();
     $$('#wsTabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
     $('#paneTable').classList.toggle('hidden', tab !== 'table');
     $('#paneAnalysis').classList.toggle('hidden', tab !== 'analysis');
@@ -3512,8 +3600,8 @@ function stats_() {
   const GUESS = [
     ['checks', /провер|check|review|дз/i], ['attendance', /посещ|attend|присут/i], ['activity', /актив|activ|login|вход/i],
     ['after', /стало|после|after|итог|текущ|end|финал/i], ['before', /было|(^|[\s_(-])до([\s_).:-]|$)|before|старт|входн|start|нач/i],
-    ['mentor', /ментор|куратор|наставник|mentor|curator|tutor/i], ['group', /групп|поток|group|stream|когорт|class/i],
-    ['name', /фио|студент|ученик|имя|name|student/i]
+    ['mentor', /ментор|куратор|наставник|mentor|curator|tutor/i], ['group', /групп|поток|ағым|group|stream|когорт|class/i],
+    ['name', /фио|студент|ученик|имя|name|student|аты|жөні|оқушы|окушы/i]
   ];
   function importCsvText(text) { importRows(parseCsv(text), 'csv'); }
   function importRows(rows, source) {
@@ -3521,10 +3609,10 @@ function stats_() {
     // строка заголовков = первая строка, где заполнено хотя бы 2 ячейки
     const hi = rows.findIndex(r => r.filter(c => c.trim()).length >= 2);
     if (hi > 0) rows = rows.slice(hi);
-    if (rows.length < 2) return toast('Не удалось найти таблицу: нужна строка заголовков и хотя бы одна строка данных');
+    if (rows.length < 2) { toast('Не удалось найти таблицу: нужна строка заголовков и хотя бы одна строка данных'); return 0; }
     const header = rows[0].map(h => h.trim());
     const used = new Set();
-    const ignored = /^(статус|причины|δ.*|№|#|n|место|no\.?)$/i;
+    const ignored = /^(статус|причины|δ.*|№.*|#|n|n[eoº°]|место|no\.?)$/i;
     const cols = [];
     header.forEach((h, i) => {
       if (ignored.test(h)) return;
@@ -3532,38 +3620,49 @@ function stats_() {
       for (const [r, re] of GUESS) if (!used.has(r) && re.test(h)) { role = r; break; }
       if (!role) {
         const vals = rows.slice(1).map(r => r[i]).filter(v => v && v.trim());
-        role = vals.length && vals.every(v => num(v) != null) ? 'number' : 'text';
+        // допускаем единичные «мусорные» значения (например, после распознавания картинки)
+        role = vals.length && vals.filter(v => num(v) != null).length >= Math.max(1, vals.length * 0.8) ? 'number' : 'text';
       } else used.add(role);
       cols.push({ id: uid(), name: h || ('Столбец ' + (i + 1)), role, i });
     });
     if (!used.has('name')) { const c = cols.find(c => c.role === 'text'); if (c) c.role = 'name'; }
     // если нет «Было/Стало», единственный числовой балл считаем «Стало» — чтобы работали статусы и рейтинг
     if (!used.has('after') && !used.has('before')) {
-      const c = cols.find(c => c.role === 'number' && /балл|оценк|score|grade|итог|рейтинг|бал/i.test(c.name));
+      const sc = cols.filter(c => c.role === 'number' && /балл|оценк|score|grade|итог|рейтинг|бал|total/i.test(c.name));
+      const c = sc.find(c => /жалпы|итог|общ|total|сумм/i.test(c.name)) || sc[sc.length - 1];
       if (c) c.role = 'after';
     }
     const data = rows.slice(1, 2001).map(r => ({ id: uid(), c: Object.fromEntries(cols.map(c => [c.id, (r[c.i] ?? '').trim()])) }))
-      .filter(r => Object.values(r.c).some(v => v !== ''));
+      .filter(r => Object.values(r.c).some(v => v !== ''))
+      // строки итогов («Итого», «Среднее», «Орташа балл») — не студенты
+      .filter(r => !Object.values(r.c).some(v => /^(итого|всего|среднее|средний балл|орташа|барлығы|total|average)/i.test(v)));
     cols.forEach(c => delete c.i);
     setTable({ cols, rows: data, source, createdAt: Date.now() }, source);
-    tab = 'table'; S.set('tab', tab);
+    tab = colOf('after') || colOf('before') ? 'rank' : 'table'; S.set('tab', tab);
     refresh(true);
+    if (tab === 'rank') { trackAnalysis(); track('ranking_view', {}, { once: true }); }
     EP.show('demo');
     toast('Загружено строк: ' + data.length + '. Проверьте типы столбцов — от них зависят анализ и рейтинг.');
+    return data.length;
   }
   function pickCsv() {
     const go = () => {
       const inp = document.createElement('input');
       inp.type = 'file'; inp.accept = window.EPFile ? EPFile.ACCEPT : '.csv,.tsv,.txt,text/csv';
+      // input в DOM: иначе часть мобильных браузеров (iOS, Telegram) не открывает выбор файла
+      inp.style.cssText = 'position:fixed;left:-9999px;opacity:0';
+      document.body.appendChild(inp);
       inp.onchange = async () => {
-        const f = inp.files[0]; if (!f) return;
-        const pdf = /\.pdf$/i.test(f.name), xl = /\.(xlsx|xls|xlsm|ods)$/i.test(f.name);
+        const f = inp.files[0]; inp.remove(); if (!f) return;
         if (!window.EPFile) { const rd = new FileReader(); rd.onload = () => importCsvText(String(rd.result)); rd.readAsText(f, 'utf-8'); return; }
-        if (pdf) toast('Читаю PDF…');
+        const kind = EPFile.isPdf(f) ? 'pdf' : EPFile.isExcel(f) ? 'excel' : EPFile.isImage(f) ? 'image' : 'csv';
+        EPFile.status('Читаю файл «' + f.name + '»…', 0.01);
         try {
-          const res = await EPFile.read(f);
-          importRows(res.rows, pdf ? 'pdf' : xl ? 'excel' : 'csv');
-        } catch (e) { console.error(e); toast(e && e.message ? e.message : 'Не удалось прочитать файл'); }
+          const res = await EPFile.read(f, (m, p) => EPFile.status(m, p));
+          const n = importRows(res.rows, kind);
+          if (n) EPFile.status(`Готово: загружено учеников — ${n}. Анализ и рейтинг построены, данные переданы во все вкладки «Панели школы».`, 'ok');
+          else EPFile.status('В файле не нашлась таблица: нужна строка заголовков и хотя бы одна строка данных.', 'error');
+        } catch (e) { console.error(e); EPFile.status(e && e.message ? e.message : 'Не удалось прочитать файл', 'error'); }
       };
       inp.click();
     };
@@ -3611,14 +3710,14 @@ function stats_() {
       if (t.matches('[data-th]')) {
         const v = num(t.value); if (v == null) return;
         TH[t.dataset.th] = v; S.set('thresholds', TH);
-        T && T.rows.forEach(r => updateRow(r.id)); const A0 = analyze(); renderKPI(A0); renderAnalysis(A0); renderRanking(A0); emit('table'); return;
+        T && T.rows.forEach(r => updateRow(r.id)); const A0 = analyze(); renderKPI(A0); renderAnalysis(A0); renderRanking(A0); toDashboard(); emit('table'); return;
       }
       const tr = t.closest('tr[data-row]');
       if (tr && t.dataset.col) {
         const row = T.rows.find(r => r.id === tr.dataset.row); if (!row) return;
         row.c[t.dataset.col] = t.value; save();
         updateRow(row.id);
-        const A = analyze(); renderKPI(A); renderAnalysis(A); renderRanking(A); emit('table', A);
+        const A = analyze(); renderKPI(A); renderAnalysis(A); renderRanking(A); toDashboard(); emit('table', A);
         track('table_edit', {}, { once: true });
       }
     });
